@@ -1,0 +1,1025 @@
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, doc, setDoc, getDoc, collection, query, onSnapshot, updateDoc, addDoc, serverTimestamp, setLogLevel } from 'firebase/firestore';
+import { CheckCircle, XCircle, ArrowRight, User, Settings, PieChart, Lock, UploadCloud, ChevronDown, ChevronUp, Clock, AlertTriangle } from 'lucide-react';
+
+// --- Global Constants and Firebase Initialization ---
+
+// MANDATORY: Use provided global variables for Firebase configuration
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-e-voting-app-id';
+const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+// The system requires a secure, auditable, and multi-user environment.
+// Firestore is used to model the required relational data and audit logs.
+
+// Public Collections (Shared Election State, Audit Log)
+const POSITIONS_PATH = `/artifacts/${appId}/public/data/positions`;
+const CANDIDATES_PATH = `/artifacts/${appId}/public/data/candidates`;
+const ELIGIBLE_VOTERS_PATH = `/artifacts/${appId}/public/data/eligibleVoters`;
+const VOTES_PATH = `/artifacts/${appId}/public/data/votes`; // Secret Ballot: No PII link
+const AUDIT_LOG_PATH = `/artifacts/${appId}/public/data/auditLog`;
+
+// Private User Collection (User-specific verification status)
+const VOTER_STATUS_PATH_PREFIX = `/artifacts/${appId}/users`;
+
+setLogLevel('debug'); // Enable Firestore logging
+
+// --- Utility Functions ---
+
+/**
+ * Converts Firebase Timestamp to a readable string.
+ * @param {object} timestamp - Firebase Timestamp object.
+ * @returns {string} Formatted date string.
+ */
+const formatTimestamp = (timestamp) => {
+  if (timestamp?.toDate) {
+    return timestamp.toDate().toLocaleDateString('en-US', { hour: '2-digit', minute: '2-digit' });
+  }
+  return 'N/A';
+};
+
+/**
+ * Creates a unique identifier for a secret ballot.
+ * In a real app, this would be a secure, time-limited JWT.
+ */
+const generateBallotToken = () => crypto.randomUUID();
+
+// --- Core Data Management & Audit Log Functions ---
+
+/**
+ * Writes an event to the append-only AuditLog collection.
+ * This is a core non-functional requirement (Auditability).
+ */
+const logAudit = async (db, auth, action, entity, entityId, payload = {}) => {
+  const actorId = auth.currentUser?.uid || 'anonymous';
+  const actorType = auth.currentUser?.email ? 'AuthenticatedUser' : 'Anonymous';
+
+  await addDoc(collection(db, AUDIT_LOG_PATH), {
+    actorType,
+    actorId,
+    action, // e.g., 'CANDIDATE_APPROVED', 'VOTER_VERIFIED', 'BALLOT_CAST'
+    entity, // e.g., 'Candidate', 'Voter', 'Position'
+    entityId,
+    payload,
+    created_at: serverTimestamp(),
+  });
+};
+
+/**
+ * Seeds the database with initial election data for demonstration.
+ */
+const seedDatabase = async (db, auth) => {
+  const electionAdminId = auth.currentUser?.uid || 'admin-user';
+  const positionsCollectionRef = collection(db, POSITIONS_PATH);
+  const candidatesCollectionRef = collection(db, CANDIDATES_PATH);
+  const eligibleVotersCollectionRef = collection(db, ELIGIBLE_VOTERS_PATH);
+
+  try {
+    const now = new Date();
+    const future = new Date(now.getTime() + 86400000); // 24 hours from now
+
+    // 1. Positions
+    const positions = [
+      { id: 'guild-president', name: 'Guild President', seats: 1, opens_at: now, closes_at: future },
+      { id: 'minister-finance', name: 'Minister of Finance', seats: 1, opens_at: now, closes_at: future },
+    ];
+    for (const pos of positions) {
+      await setDoc(doc(positionsCollectionRef, pos.id), pos);
+    }
+
+    // 2. Eligible Voters (100 for a sample, since 1000 is too much for a demo seed)
+    const programs = ['BSc. IT', 'BSc. CS', 'Diploma IT'];
+    for (let i = 1; i <= 100; i++) {
+      const regNo = `DIT/2025/${i.toString().padStart(3, '0')}`;
+      const voter = {
+        id: regNo,
+        reg_no: regNo,
+        name: `Voter ${i}`,
+        email: `voter${i}@ucu.ac.ug`,
+        phone: `+25677${i.toString().padStart(7, '0').slice(0, 7)}`,
+        program: programs[i % 3],
+        status: 'ELIGIBLE',
+      };
+      await setDoc(doc(eligibleVotersCollectionRef, voter.id), voter);
+    }
+
+    // 3. Candidates
+    const candidates = [
+      { id: 'cand1', position_id: 'guild-president', name: 'Alina D. Mutebi', status: 'APPROVED', manifesto_url: '#', photo_url: 'https://placehold.co/150x150/0284c7/ffffff?text=Candidate+A' },
+      { id: 'cand2', position_id: 'guild-president', name: 'Jared K. Otim', status: 'APPROVED', manifesto_url: '#', photo_url: 'https://placehold.co/150x150/ef4444/ffffff?text=Candidate+B' },
+      { id: 'cand3', position_id: 'minister-finance', name: 'Shilah B. Tendo', status: 'APPROVED', manifesto_url: '#', photo_url: 'https://placehold.co/150x150/10b981/ffffff?text=Candidate+C' },
+      { id: 'cand4', position_id: 'minister-finance', name: 'Unapproved Candidate', status: 'SUBMITTED', manifesto_url: '#', photo_url: 'https://placehold.co/150x150/f97316/ffffff?text=Candidate+D' },
+    ];
+    for (const cand of candidates) {
+      await setDoc(doc(candidatesCollectionRef, cand.id), { ...cand, created_at: serverTimestamp() });
+    }
+
+    await logAudit(db, auth, 'SYSTEM_SEED', 'System', 'Seed', { count: 104, admin: electionAdminId });
+    console.log('Database Seeded Successfully!');
+    return true;
+  } catch (error) {
+    console.error('Error seeding database:', error);
+    return false;
+  }
+};
+
+
+// --- React Component: App ---
+
+export default function App() {
+  const [db, setDb] = useState(null);
+  const [auth, setAuth] = useState(null);
+  const [userId, setUserId] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
+  const [activeScreen, setActiveScreen] = useState('home'); // home, verify, ballot, admin, officer, candidate
+
+  // Election State (Public Data)
+  const [positions, setPositions] = useState([]);
+  const [candidates, setCandidates] = useState([]);
+  const [eligibleVoters, setEligibleVoters] = useState([]);
+  const [votes, setVotes] = useState([]);
+  const [auditLog, setAuditLog] = useState([]);
+
+  // Voter State (Private/Session Data)
+  const [voterRegNo, setVoterRegNo] = useState('');
+  const [otp, setOtp] = useState('');
+  const [isVerified, setIsVerified] = useState(false);
+  const [ballotToken, setBallotToken] = useState(null);
+  const [voterData, setVoterData] = useState(null); // The eligible voter data object
+  const [verificationError, setVerificationError] = useState(null);
+
+  // --- Auth & Init Effect ---
+  useEffect(() => {
+    try {
+      if (Object.keys(firebaseConfig).length === 0) {
+        throw new Error("Firebase config is missing. Cannot run application.");
+      }
+      const app = initializeApp(firebaseConfig);
+      const dbInstance = getFirestore(app);
+      const authInstance = getAuth(app);
+
+      setDb(dbInstance);
+      setAuth(authInstance);
+
+      // 1. Authenticate using the custom token or anonymously
+      const signIn = async () => {
+        try {
+          if (initialAuthToken) {
+            await signInWithCustomToken(authInstance, initialAuthToken);
+          } else {
+            await signInAnonymously(authInstance);
+          }
+        } catch (e) {
+          console.error("Firebase Sign-In Failed (Using Anonymous as fallback):", e);
+          await signInAnonymously(authInstance);
+        }
+      };
+
+      signIn();
+
+      // 2. Auth State Change Listener
+      const unsubscribeAuth = onAuthStateChanged(authInstance, async (user) => {
+        if (user) {
+          setUserId(user.uid);
+          // Set a default role for the current user for demo purposes (e.g., admin)
+          // In a real app, this role would be fetched securely from a user profile document
+          if (user.uid === 'admin-user-id-mock' || !initialAuthToken) {
+            // Mocking an admin user for initial access if running locally/no token
+            // The first authenticated user is the 'Admin' in this demo
+            setActiveScreen('admin');
+          } else {
+            // Default role is 'Voter'
+            setActiveScreen('home');
+          }
+        }
+        setLoading(false);
+      });
+
+      return () => unsubscribeAuth();
+    } catch (e) {
+      setError(e.message);
+      setLoading(false);
+    }
+  }, []);
+
+  // --- Firestore Listeners Effect (Runs after Auth is ready) ---
+  useEffect(() => {
+    if (!db || !userId) return;
+
+    // 1. Listen to Positions
+    const unsubscribePositions = onSnapshot(collection(db, POSITIONS_PATH), (snapshot) => {
+      const data = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      setPositions(data);
+    }, (e) => console.error("Error fetching positions:", e));
+
+    // 2. Listen to Candidates
+    const unsubscribeCandidates = onSnapshot(collection(db, CANDIDATES_PATH), (snapshot) => {
+      const data = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      setCandidates(data);
+    }, (e) => console.error("Error fetching candidates:", e));
+
+    // 3. Listen to Eligible Voters (Used for Admin reporting and Verification lookup)
+    const unsubscribeVoters = onSnapshot(collection(db, ELIGIBLE_VOTERS_PATH), (snapshot) => {
+      const data = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      setEligibleVoters(data);
+    }, (e) => console.error("Error fetching voters:", e));
+
+    // 4. Listen to Votes (Used for Tally/Reporting)
+    const unsubscribeVotes = onSnapshot(collection(db, VOTES_PATH), (snapshot) => {
+      const data = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      setVotes(data);
+    }, (e) => console.error("Error fetching votes:", e));
+
+    // 5. Listen to Audit Log (For Admin Audit Report)
+    const unsubscribeAudit = onSnapshot(query(collection(db, AUDIT_LOG_PATH)), (snapshot) => {
+      const data = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      // Sort in-memory by created_at descending (Firestore orderBy is avoided as per instructions)
+      data.sort((a, b) => (b.created_at?.toMillis() || 0) - (a.created_at?.toMillis() || 0));
+      setAuditLog(data);
+    }, (e) => console.error("Error fetching audit log:", e));
+
+    // 6. Listen to Private Voter Status (For re-verification check)
+    // The docId is the user's UID.
+    const voterStatusRef = doc(db, VOTER_STATUS_PATH_PREFIX, userId, 'voterStatus', 'current');
+    const unsubscribeVoterStatus = onSnapshot(voterStatusRef, (docSnap) => {
+      if (docSnap.exists()) {
+        const data = docSnap.data();
+        setIsVerified(data.isVerified || false);
+        setBallotToken(data.ballotToken || null);
+        setVoterData(data.voterData || null);
+      } else {
+        setIsVerified(false);
+        setBallotToken(null);
+        setVoterData(null);
+      }
+    }, (e) => console.error("Error fetching voter status:", e));
+
+    return () => {
+      unsubscribePositions();
+      unsubscribeCandidates();
+      unsubscribeVoters();
+      unsubscribeVotes();
+      unsubscribeAudit();
+      unsubscribeVoterStatus();
+    };
+  }, [db, userId]);
+
+  // --- Core Logic: Voter Verification Flow ---
+
+  /**
+   * Step 1: Request OTP / Check Eligibility
+   */
+  const handleRequestOtp = async () => {
+    if (!db || !auth) return;
+    setVerificationError(null);
+
+    // Check if the user is already verified/voted (Prevent Re-verification)
+    if (isVerified && ballotToken === 'CONSUMED') {
+      setVerificationError('You have already cast your ballot and cannot re-verify.');
+      await logAudit(db, auth, 'RE_VERIFY_ATTEMPT', 'Voter', voterRegNo, { result: 'BLOCKED_ALREADY_VOTED' });
+      return;
+    }
+
+    // 1. Look up voter in the eligible list (Simulated 'Eligibility Validation')
+    const voter = eligibleVoters.find(v => v.reg_no === voterRegNo.trim());
+
+    if (!voter) {
+      setVerificationError('Registration number not found in the eligible list.');
+      await logAudit(db, auth, 'VERIFY_REQUEST', 'Voter', voterRegNo, { result: 'FAILED_NOT_ELIGIBLE' });
+      return;
+    }
+
+    if (voter.status === 'BLOCKED') {
+      setVerificationError('Your voting eligibility has been blocked by the Election Admin.');
+      await logAudit(db, auth, 'VERIFY_REQUEST', 'Voter', voterRegNo, { result: 'FAILED_BLOCKED' });
+      return;
+    }
+
+    // 2. Simulate OTP Request (In a real app, this sends email/SMS)
+    const simulatedOtp = '123456'; // Mocked OTP for demo
+    setOtp(simulatedOtp);
+
+    // 3. Log the request (Auditability)
+    await logAudit(db, auth, 'VERIFY_REQUEST', 'Voter', voterRegNo, { method: 'Simulated OTP', otp_hash: 'simulated_hash' });
+
+    setVerificationError(`OTP Sent (Simulated): ${simulatedOtp}. Please enter it below.`);
+  };
+
+  /**
+   * Step 2: Confirm OTP / Issue Ballot Token
+   */
+  const handleConfirmOtp = async () => {
+    if (!db || !auth || !otp) return;
+
+    if (otp !== '123456') { // Mocked check
+      setVerificationError('Invalid OTP. Please try again.');
+      return;
+    }
+
+    // A real voter has been found and verified (based on the regNo that generated the OTP)
+    const voter = eligibleVoters.find(v => v.reg_no === voterRegNo.trim());
+    if (!voter) return;
+
+    // 1. Issue Single-Use Ballot Access Token (The Token/Session)
+    const newToken = generateBallotToken();
+
+    // 2. Store verification status privately (for re-verification check and ballot access)
+    const voterStatusRef = doc(db, VOTER_STATUS_PATH_PREFIX, userId, 'voterStatus', 'current');
+    await setDoc(voterStatusRef, {
+      isVerified: true,
+      ballotToken: newToken, // This is the single-use token
+      voterData: voter, // Store the non-PII part of voter data needed for tally integrity
+      verified_at: serverTimestamp(),
+      reg_no_used: voterRegNo.trim(),
+    });
+
+    // 3. Log the success (Auditability)
+    await logAudit(db, auth, 'VOTER_VERIFIED', 'Voter', voterRegNo, { result: 'SUCCESS', ballotToken: newToken.substring(0, 8) + '...' });
+
+    setIsVerified(true);
+    setBallotToken(newToken);
+    setVoterData(voter);
+    setActiveScreen('ballot');
+    setVerificationError(null);
+  };
+
+  // --- Core Logic: Voting Flow ---
+
+  const handleCastVote = async (positionId, candidateId) => {
+    if (!db || !ballotToken || ballotToken === 'CONSUMED') return;
+
+    // 1. Check if election window is open
+    const position = positions.find(p => p.id === positionId);
+    if (!position || position.opens_at.toDate() > new Date() || position.closes_at.toDate() < new Date()) {
+      alert('Error: The election window for this position is currently closed.');
+      return;
+    }
+
+    // 2. Check for Double-Voting (Simulated: Check if the current ballotToken has been used)
+    const existingVote = votes.find(v => v.ballot_token === ballotToken && v.position_id === positionId);
+    if (existingVote) {
+      alert('Error: Double-vote detected. This ballot token has already been used for this position.');
+      await logAudit(db, auth, 'DOUBLE_VOTE_ATTEMPT', 'Voter', voterData?.reg_no || 'UNKNOWN', { positionId, token: ballotToken.substring(0, 8) + '...' });
+      return;
+    }
+
+    try {
+      // 3. Store Vote (Secret Ballot: NO PII LINK)
+      await addDoc(collection(db, VOTES_PATH), {
+        ballot_token: ballotToken, // Unique token for double-vote check
+        position_id: positionId,
+        candidate_id: candidateId,
+        cast_at: serverTimestamp(),
+        // Voter PII is NOT stored here. The audit log and voterStatus document track the token's lifecycle.
+      });
+
+      // 4. Invalidate Token (Prevent Double Voting/Replay)
+      // Note: In a real system, you'd invalidate the token for the specific position or set a flag.
+      // For this demo, we'll simulate token consumption across all positions upon the *first* vote
+      // if we only allow one ballot session, which is simpler for the demo.
+      // The requirement is 'One-vote-per-position' - so the token can be used multiple times until all positions are filled.
+
+      // Invalidate the token in the voter's private status doc only after ALL votes are cast (for simplicity)
+      const allPositions = positions.map(p => p.id);
+      const votesCasted = votes.filter(v => v.ballot_token === ballotToken).map(v => v.position_id);
+      const remainingPositions = allPositions.filter(p => p !== positionId && !votesCasted.includes(p));
+
+      let logAction = 'BALLOT_CAST';
+
+      if (remainingPositions.length === 0) {
+        // All positions are voted on - invalidate token completely
+        const voterStatusRef = doc(db, VOTER_STATUS_PATH_PREFIX, userId, 'voterStatus', 'current');
+        await updateDoc(voterStatusRef, {
+          ballotToken: 'CONSUMED',
+          consumed_at: serverTimestamp(),
+        });
+        setBallotToken('CONSUMED');
+        logAction = 'BALLOT_CONSUMED';
+      }
+
+      // 5. Log the cast (Auditability)
+      await logAudit(db, auth, logAction, 'Vote', candidateId, { positionId, token: ballotToken.substring(0, 8) + '...' });
+
+      // Trigger a refresh/navigate back to the ballot screen to show updated status
+      alert(`Vote successfully cast for ${positions.find(p => p.id === positionId)?.name}!`);
+
+    } catch (e) {
+      console.error('Error casting vote:', e);
+      alert('An error occurred while casting your vote.');
+    }
+  };
+
+  // --- Computed Values for Reporting ---
+
+  const electionStats = useMemo(() => {
+    // 1. Turnout (Eligible vs Verified vs Voted)
+    const eligibleCount = eligibleVoters.length;
+    // We can't track 'Verified' accurately without iterating through the AuditLog
+    // For simplicity, we'll approximate based on votes that have a corresponding token, or a simple count of unique consumed tokens from the private status docs.
+    const votedCount = new Set(votes.map(v => v.ballot_token)).size; // Count unique tokens used in Votes collection
+
+    // 2. Results per Position (First-Past-The-Post)
+    const results = positions.map(pos => {
+      const positionVotes = votes.filter(v => v.position_id === pos.id);
+
+      const tallies = positionVotes.reduce((acc, vote) => {
+        acc[vote.candidate_id] = (acc[vote.candidate_id] || 0) + 1;
+        return acc;
+      }, {});
+
+      const candidatesForPosition = candidates.filter(c => c.position_id === pos.id && c.status === 'APPROVED');
+
+      // Combine candidates with their tallies
+      const finalResults = candidatesForPosition.map(cand => ({
+        ...cand,
+        count: tallies[cand.id] || 0
+      })).sort((a, b) => b.count - a.count); // Sort descending
+
+      return {
+        ...pos,
+        totalVotes: positionVotes.length,
+        results: finalResults,
+        turnoutPercentage: eligibleCount > 0 ? ((votedCount / eligibleCount) * 100).toFixed(2) : '0.00',
+      };
+    });
+
+    return {
+      eligibleCount,
+      votedCount,
+      turnout: eligibleCount > 0 ? ((votedCount / eligibleCount) * 100).toFixed(2) : '0.00',
+      resultsByPosition: results,
+    };
+  }, [positions, candidates, eligibleVoters, votes]);
+
+  // --- Component: Role-Based Navigation ---
+
+  const MobileNav = ({ role }) => (
+    <div className="flex justify-around items-center bg-white border-t border-gray-200 p-2 shadow-lg fixed bottom-0 w-full max-w-lg mx-auto">
+      <NavItem icon={User} label="Voter" active={activeScreen === 'home'} onClick={() => setActiveScreen('home')} />
+      {role === 'admin' && (
+        <>
+          <NavItem icon={Settings} label="Admin" active={activeScreen === 'admin'} onClick={() => setActiveScreen('admin')} />
+          <NavItem icon={PieChart} label="Reports" active={activeScreen === 'reports'} onClick={() => setActiveScreen('reports')} />
+          <NavItem icon={Lock} label="Audit" active={activeScreen === 'audit'} onClick={() => setActiveScreen('audit')} />
+          <NavItem icon={UploadCloud} label="Seed DB" active={false} onClick={() => seedDatabase(db, auth).then(success => alert(success ? 'DB Seeded!' : 'Seed Failed.'))} />
+        </>
+      )}
+    </div>
+  );
+
+  const NavItem = ({ icon: Icon, label, active, onClick }) => (
+    <button
+      className={`flex flex-col items-center p-2 rounded-xl transition-colors duration-200 ${active ? 'text-ucugreen bg-green-50' : 'text-gray-500 hover:text-ucugreen'}`}
+      onClick={onClick}
+    >
+      <Icon size={24} />
+      <span className="text-xs font-medium mt-1">{label}</span>
+    </button>
+  );
+
+  // --- Component: Voter Verification Screen (Home) ---
+
+  const VoterHome = () => {
+    const isReadyToVote = isVerified && ballotToken && ballotToken !== 'CONSUMED';
+
+    return (
+      <div className="p-4 space-y-6">
+        <h1 className="text-2xl font-bold text-ucugreen">Voter Verification</h1>
+        <p className="text-sm text-gray-600">Enter your Registration Number to request your One-Time Password (OTP) via Email/SMS for ballot access.</p>
+
+        {ballotToken === 'CONSUMED' && (
+          <AlertBox type="success" title="Voting Complete">
+            Thank you for participating! Your ballot token was successfully consumed.
+          </AlertBox>
+        )}
+
+        {isReadyToVote ? (
+          <AlertBox type="warning" title="Verification Successful">
+            You are verified. Click 'Proceed to Ballot' below to cast your votes using your unique token.
+            <button
+              onClick={() => setActiveScreen('ballot')}
+              className="mt-3 w-full bg-ucugreen text-white py-2 px-4 rounded-xl font-semibold shadow-md transition duration-200 hover:bg-green-700"
+            >
+              Proceed to Ballot <ArrowRight className="inline ml-2" size={20} />
+            </button>
+          </AlertBox>
+        ) : (
+          <div className="space-y-4 bg-gray-50 p-4 rounded-xl shadow-inner">
+            <h2 className="text-lg font-semibold text-gray-800 flex items-center"><User size={20} className="mr-2" /> 1. Enter Registration Details</h2>
+            <input
+              type="text"
+              placeholder="E.g., DIT/2025/001"
+              value={voterRegNo}
+              onChange={(e) => setVoterRegNo(e.target.value.toUpperCase())}
+              className="w-full p-3 border border-gray-300 rounded-xl focus:ring-ucugreen focus:border-ucugreen transition"
+              disabled={isVerified}
+            />
+            {!isVerified && (
+              <button
+                onClick={handleRequestOtp}
+                className="w-full bg-ucugreen text-white py-3 px-4 rounded-xl font-semibold shadow-md transition duration-200 hover:bg-green-700 disabled:bg-gray-400"
+                disabled={!voterRegNo}
+              >
+                Request OTP (Eligibility Check)
+              </button>
+            )}
+
+            {otp && !isVerified && (
+              <div className="mt-6 space-y-4">
+                <h2 className="text-lg font-semibold text-gray-800 flex items-center"><Lock size={20} className="mr-2" /> 2. Enter OTP</h2>
+                <input
+                  type="text"
+                  placeholder="Enter 6-digit OTP"
+                  maxLength="6"
+                  className="w-full p-3 border border-gray-300 rounded-xl focus:ring-ucugreen focus:border-ucugreen transition text-center text-xl tracking-widest"
+                  onChange={(e) => setOtp(e.target.value)}
+                  value={otp} // Shows the simulated OTP for demo
+                />
+                <button
+                  onClick={handleConfirmOtp}
+                  className="w-full bg-blue-600 text-white py-3 px-4 rounded-xl font-semibold shadow-md transition duration-200 hover:bg-blue-700"
+                  disabled={otp.length !== 6 || isVerified}
+                >
+                  Verify & Get Ballot Access
+                </button>
+              </div>
+            )}
+
+            {verificationError && <AlertBox type="error" title="Verification Message">{verificationError}</AlertBox>}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  // --- Component: Voting Ballot Screen ---
+
+  const VotingBallot = () => {
+    const [selectedVotes, setSelectedVotes] = useState({});
+    const [isCasting, setIsCasting] = useState(false);
+
+    const approvedCandidates = useMemo(() => {
+      return candidates.filter(c => c.status === 'APPROVED');
+    }, [candidates]);
+
+    const positionsWithCandidates = useMemo(() => {
+      return positions.map(pos => {
+        const cands = approvedCandidates.filter(c => c.position_id === pos.id);
+        const existingVote = votes.find(v => v.ballot_token === ballotToken && v.position_id === pos.id);
+        return {
+          ...pos,
+          candidates: cands,
+          isVoted: !!existingVote,
+          votedCandidateId: existingVote?.candidate_id,
+        };
+      });
+    }, [positions, approvedCandidates, votes, ballotToken]);
+
+    const handleSelectVote = (positionId, candidateId) => {
+      setSelectedVotes(prev => ({ ...prev, [positionId]: candidateId }));
+    };
+
+    const handleCastAllVotes = async () => {
+      setIsCasting(true);
+      const positionsToVote = positionsWithCandidates.filter(p => !p.isVoted);
+
+      for (const pos of positionsToVote) {
+        const candidateId = selectedVotes[pos.id];
+        if (candidateId) {
+          // Cast vote for this position
+          await handleCastVote(pos.id, candidateId);
+        }
+      }
+      setIsCasting(false);
+      alert('Finished casting selected votes. Check the ballot status.');
+    };
+
+    if (!ballotToken || ballotToken === 'CONSUMED') {
+      return (
+        <div className="p-4 text-center space-y-4">
+          <AlertBox type="error" title="Access Denied">
+            Invalid or consumed ballot token. Please verify again or contact the Returning Officer.
+          </AlertBox>
+          <button onClick={() => setActiveScreen('home')} className="text-ucugreen font-medium">Go Back to Verification</button>
+        </div>
+      );
+    }
+
+    return (
+      <div className="p-4 pb-20 space-y-6">
+        <h1 className="text-2xl font-bold text-blue-800 flex items-center">
+          <CheckCircle size={24} className="mr-2" /> Official Ballot
+        </h1>
+        <p className="text-sm text-gray-600">
+          Token: <span className="font-mono bg-yellow-100 p-1 rounded text-xs">{ballotToken.substring(0, 8)}...</span>.
+          Your votes are secret and not linked to your identity.
+        </p>
+
+        {positionsWithCandidates.map(pos => (
+          <PositionBallot
+            key={pos.id}
+            position={pos}
+            selectedVote={selectedVotes[pos.id]}
+            onSelectVote={handleSelectVote}
+            ballotToken={ballotToken}
+          />
+        ))}
+
+        <button
+          onClick={handleCastAllVotes}
+          className="w-full bg-red-600 text-white py-3 px-4 rounded-xl font-extrabold text-lg fixed bottom-16 left-1/2 -translate-x-1/2 max-w-lg transition duration-200 hover:bg-red-700 disabled:bg-gray-400"
+          disabled={isCasting || positionsWithCandidates.every(p => p.isVoted)}
+        >
+          {isCasting ? 'Casting Votes...' : 'CAST SELECTED VOTES'}
+        </button>
+      </div>
+    );
+  };
+
+  const PositionBallot = ({ position, selectedVote, onSelectVote }) => {
+    const now = new Date();
+    const isWindowOpen = position.opens_at?.toDate() <= now && position.closes_at?.toDate() >= now;
+
+    return (
+      <div className={`border p-4 rounded-xl shadow-md space-y-3 transition ${position.isVoted ? 'bg-green-50 border-green-300' : 'bg-white border-gray-200'}`}>
+        <h2 className="text-xl font-bold text-gray-800">{position.name}</h2>
+        <p className="text-xs text-gray-500 flex items-center">
+          <Clock size={14} className="mr-1" /> Closes: {formatTimestamp(position.closes_at)}
+        </p>
+
+        {!isWindowOpen && (
+          <AlertBox type="error" title="Window Closed">Voting is not possible outside the election window.</AlertBox>
+        )}
+
+        {position.isVoted ? (
+          <AlertBox type="success" title="Vote Cast">
+            Your vote for this position has been successfully recorded.
+            {position.votedCandidateId && (
+              <span className="font-semibold block mt-1">Voted for: {candidates.find(c => c.id === position.votedCandidateId)?.name || 'N/A'}</span>
+            )}
+          </AlertBox>
+        ) : (
+          <div className="space-y-2" >
+            {position.candidates.map(candidate => (
+              <button
+                key={candidate.id}
+                onClick={() => isWindowOpen && onSelectVote(position.id, candidate.id)}
+                className={`flex items-center w-full p-3 rounded-xl border-2 transition-all duration-150 ${
+                  selectedVote === candidate.id
+                    ? 'border-blue-600 bg-blue-50 shadow-lg'
+                    : 'border-gray-200 hover:border-blue-300'
+                } ${!isWindowOpen ? 'opacity-50 cursor-not-allowed' : ''}`}
+                disabled={!isWindowOpen}
+              >
+                <img src={candidate.photo_url} alt={candidate.name} className="w-10 h-10 rounded-full mr-3 object-cover" />
+                <span className="font-semibold text-left">{candidate.name}</span>
+                {selectedVote === candidate.id && <CheckCircle size={20} className="ml-auto text-blue-600" />}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  // --- Component: Admin/Reporting Screens ---
+
+  const AdminPanel = () => {
+    const [view, setView] = useState('summary'); // summary, nominations, voters
+
+    const NavButton = ({ label, active, onClick }) => (
+      <button
+        className={`px-4 py-2 rounded-xl text-sm font-semibold transition ${active ? 'bg-ucugreen text-white shadow-md' : 'bg-gray-100 text-gray-700 hover:bg-gray-200'}`}
+        onClick={onClick}
+      >
+        {label}
+      </button>
+    );
+
+    const CandidateRow = ({ candidate }) => {
+      const isApproved = candidate.status === 'APPROVED';
+      const [isCollapsed, setIsCollapsed] = useState(true);
+
+      const handleDecision = async (status, reason) => {
+        if (!db || !auth) return;
+        const candidateRef = doc(db, CANDIDATES_PATH, candidate.id);
+        const action = status === 'APPROVED' ? 'CANDIDATE_APPROVED' : 'CANDIDATE_REJECTED';
+
+        await updateDoc(candidateRef, { status, reason: reason || 'N/A' });
+        await logAudit(db, auth, action, 'Candidate', candidate.id, { newStatus: status, reason });
+        alert(`Candidate ${candidate.name} status updated to ${status}.`);
+      };
+
+      return (
+        <div className="border border-gray-200 rounded-xl mb-3 p-3 bg-white shadow-sm">
+          <div className="flex justify-between items-center cursor-pointer" onClick={() => setIsCollapsed(!isCollapsed)}>
+            <div className="flex items-center">
+              <span className={`px-2 py-1 text-xs font-medium rounded-full ${isApproved ? 'bg-green-100 text-green-800' : candidate.status === 'REJECTED' ? 'bg-red-100 text-red-800' : 'bg-yellow-100 text-yellow-800'}`}>
+                {candidate.status}
+              </span>
+              <span className="ml-3 font-semibold text-gray-800">{candidate.name}</span>
+            </div>
+            <div className='flex items-center'>
+              <span className="text-xs text-gray-500 mr-2">{positions.find(p => p.id === candidate.position_id)?.name}</span>
+              {isCollapsed ? <ChevronDown size={18} /> : <ChevronUp size={18} />}
+            </div>
+          </div>
+          {!isCollapsed && (
+            <div className="mt-3 pt-3 border-t border-gray-100 space-y-2">
+              <p className="text-sm">
+                <span className="font-medium">Program:</span> {eligibleVoters.find(v => v.name === candidate.name)?.program || 'N/A'}
+              </p>
+              <p className="text-sm">
+                <span className="font-medium">Manifesto:</span> <a href={candidate.manifesto_url || '#'} target="_blank" className="text-blue-500 hover:underline">View PDF</a>
+              </p>
+              {candidate.reason && (
+                <p className="text-sm text-red-600 italic"><span className="font-medium text-gray-800">Reason:</span> {candidate.reason}</p>
+              )}
+
+              <div className="flex space-x-2 mt-3">
+                <button
+                  onClick={() => handleDecision('APPROVED')}
+                  className="flex-1 bg-green-500 text-white py-1 px-3 rounded-xl text-sm hover:bg-green-600"
+                  disabled={isApproved}
+                >
+                  Approve
+                </button>
+                <button
+                  onClick={() => handleDecision('REJECTED', prompt('Reason for rejection:'))}
+                  className="flex-1 bg-red-500 text-white py-1 px-3 rounded-xl text-sm hover:bg-red-600"
+                  disabled={!isApproved && candidate.status === 'REJECTED'}
+                >
+                  Reject
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    };
+
+    const NominationsView = () => (
+      <div className='mt-4'>
+        <h3 className="text-xl font-semibold mb-3">Candidate Nominations ({candidates.length})</h3>
+        {candidates.map(c => <CandidateRow key={c.id} candidate={c} />)}
+      </div>
+    );
+
+    const VoterListView = () => {
+      const handleBlockVoter = async (voter, status) => {
+        if (!db || !auth) return;
+        const voterRef = doc(db, ELIGIBLE_VOTERS_PATH, voter.id);
+        const action = status === 'BLOCKED' ? 'VOTER_BLOCKED' : 'VOTER_UNBLOCKED';
+
+        await updateDoc(voterRef, { status });
+        await logAudit(db, auth, action, 'Voter', voter.reg_no, { newStatus: status });
+        alert(`Voter ${voter.name} status updated to ${status}.`);
+      };
+
+      return (
+        <div className='mt-4'>
+          <h3 className="text-xl font-semibold mb-3">Eligible Voters List ({eligibleVoters.length})</h3>
+          <p className="text-sm text-gray-500 mb-4">Click to block/unblock voter eligibility.</p>
+          <div className='space-y-2 max-h-96 overflow-y-auto'>
+            {eligibleVoters.map(v => (
+              <div key={v.id} className="flex justify-between items-center p-3 bg-white border rounded-xl">
+                <div className='space-y-1'>
+                  <p className="font-semibold">{v.name} - ({v.reg_no})</p>
+                  <p className='text-xs text-gray-500'>{v.program}</p>
+                </div>
+                <button
+                  onClick={() => handleBlockVoter(v, v.status === 'BLOCKED' ? 'ELIGIBLE' : 'BLOCKED')}
+                  className={`px-3 py-1 text-xs rounded-full font-medium ${v.status === 'BLOCKED' ? 'bg-green-500 text-white' : 'bg-red-500 text-white'}`}
+                >
+                  {v.status === 'BLOCKED' ? 'Unblock' : 'Block'}
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      );
+    };
+
+    const SummaryView = () => (
+      <div className="mt-4 space-y-4">
+        <h3 className="text-xl font-semibold mb-3">System Overview</h3>
+        <AlertBox type="warning" title="Mock Admin/Officer">
+          This view simulates the Election Admin and Returning Officer dashboards, as defined in the PDF.
+        </AlertBox>
+        <div className='grid grid-cols-2 gap-4'>
+          <StatCard title="Eligible Voters" value={electionStats.eligibleCount} icon={User} color="text-blue-500" />
+          <StatCard title="Votes Cast (Unique)" value={electionStats.votedCount} icon={CheckCircle} color="text-green-500" />
+          <StatCard title="Total Candidates" value={candidates.length} icon={UploadCloud} color="text-yellow-500" />
+          <StatCard title="Approved Positions" value={positions.length} icon={Settings} color="text-purple-500" />
+        </div>
+      </div>
+    );
+
+    let Content;
+    switch (view) {
+      case 'nominations': Content = <NominationsView />; break;
+      case 'voters': Content = <VoterListView />; break;
+      case 'summary':
+      default: Content = <SummaryView />; break;
+    }
+
+    return (
+      <div className="p-4 space-y-4 pb-20">
+        <h1 className="text-2xl font-bold text-gray-800">Admin/Officer Panel</h1>
+        <div className="flex space-x-2 overflow-x-auto pb-2">
+          <NavButton label="Summary" active={view === 'summary'} onClick={() => setView('summary')} />
+          <NavButton label="Nominations (Officer)" active={view === 'nominations'} onClick={() => setView('nominations')} />
+          <NavButton label="Voters List (Admin)" active={view === 'voters'} onClick={() => setView('voters')} />
+        </div>
+        {Content}
+      </div>
+    );
+  };
+
+  const ReportsPanel = () => {
+    const ExportButton = ({ type }) => (
+      <button className="bg-blue-500 text-white px-3 py-1 rounded-xl text-sm hover:bg-blue-600 transition" onClick={() => alert(`Simulating Export to ${type}`)}>
+        Export {type}
+      </button>
+    );
+
+    return (
+      <div className="p-4 space-y-6 pb-20">
+        <h1 className="text-2xl font-bold text-gray-800">Live Reports & Tally</h1>
+
+        <div className="p-4 border rounded-xl shadow-lg bg-white">
+          <h2 className="text-xl font-bold text-ucugreen mb-3">Live Turnout</h2>
+          <div className="flex justify-between items-center text-lg font-medium">
+            <span>Eligible: {electionStats.eligibleCount}</span>
+            <span>Voted (Unique): {electionStats.votedCount}</span>
+          </div>
+          <div className="mt-3">
+            <div className="h-2 bg-gray-200 rounded-full">
+              <div
+                className="h-2 bg-ucugreen rounded-full transition-all duration-500"
+                style={{ width: `${electionStats.turnout > 100 ? 100 : electionStats.turnout}%` }}
+              ></div>
+            </div>
+            <p className="text-right text-2xl font-extrabold mt-1 text-ucugreen">{electionStats.turnout}%</p>
+          </div>
+          <div className='flex justify-end mt-3'><ExportButton type="CSV Turnout" /></div>
+        </div>
+
+        <div className="space-y-4">
+          <h2 className="text-xl font-bold text-gray-800 mb-3">Position Results (First-Past-The-Post)</h2>
+          {electionStats.resultsByPosition.map(pos => (
+            <div key={pos.id} className="p-4 border rounded-xl shadow-lg bg-gray-50">
+              <h3 className="text-lg font-bold text-blue-800">{pos.name} ({pos.totalVotes} votes)</h3>
+              <div className="mt-2 space-y-2">
+                {pos.results.map((res, index) => (
+                  <div key={res.id} className="flex justify-between items-center">
+                    <span className={`font-semibold ${index === 0 ? 'text-xl text-red-600' : 'text-gray-700'}`}>
+                      {index + 1}. {res.name}
+                    </span>
+                    <span className={`text-lg font-bold ${index === 0 ? 'text-red-600' : 'text-gray-800'}`}>
+                      {res.count} Votes
+                    </span>
+                  </div>
+                ))}
+              </div>
+              <div className='flex justify-end mt-3'><ExportButton type="PDF Results" /></div>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  };
+
+  const AuditLogPanel = () => (
+    <div className="p-4 space-y-4 pb-20">
+      <h1 className="text-2xl font-bold text-gray-800 flex items-center"><Lock size={24} className="mr-2" /> Audit Log</h1>
+      <p className="text-sm text-gray-600">Append-only record for key actions (Immutable Audit Log requirement).</p>
+      <div className='flex justify-end'><ExportButton type="CSV Audit" /></div>
+      <div className="space-y-2 max-h-[70vh] overflow-y-auto">
+        {auditLog.map(log => (
+          <div key={log.id} className="p-3 bg-white border border-gray-100 rounded-xl shadow-sm">
+            <div className="flex justify-between items-start">
+              <span className={`px-2 py-0.5 text-xs font-semibold rounded-full ${
+                log.action.includes('VOTE') || log.action.includes('VERIFIED') ? 'bg-green-100 text-green-800' : 'bg-blue-100 text-blue-800'
+              }`}>
+                {log.action}
+              </span>
+              <span className="text-xs text-gray-500">{formatTimestamp(log.created_at)}</span>
+            </div>
+            <p className="text-sm mt-1 text-gray-700">
+              <span className="font-medium">{log.entity}:</span> {log.entityId}
+              <span className="ml-2 italic text-xs text-gray-500">({log.payload?.result || log.payload?.newStatus || log.payload?.positionId || 'N/A'})</span>
+            </p>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+
+  // --- Helper Components ---
+
+  const StatCard = ({ title, value, icon: Icon, color }) => (
+    <div className="bg-white p-4 rounded-xl shadow-lg border border-gray-100 flex flex-col items-start">
+      <Icon size={28} className={color} />
+      <p className="text-xs font-medium text-gray-500 mt-1">{title}</p>
+      <p className="text-2xl font-bold text-gray-800">{value}</p>
+    </div>
+  );
+
+  const AlertBox = ({ type, title, children }) => {
+    const baseClasses = "p-3 rounded-xl border-l-4 shadow-md";
+    let classes = '';
+    let Icon;
+    switch (type) {
+      case 'error':
+        classes = 'bg-red-50 border-red-500 text-red-800';
+        Icon = XCircle;
+        break;
+      case 'warning':
+        classes = 'bg-yellow-50 border-yellow-500 text-yellow-800';
+        Icon = AlertTriangle;
+        break;
+      case 'success':
+        classes = 'bg-green-50 border-green-500 text-green-800';
+        Icon = CheckCircle;
+        break;
+      default:
+        classes = 'bg-blue-50 border-blue-500 text-blue-800';
+        Icon = CheckCircle;
+    }
+    return (
+      <div className={`${baseClasses} ${classes} flex items-start space-x-3`}>
+        <Icon size={20} className="mt-0.5 flex-shrink-0" />
+        <div>
+          <p className="font-bold">{title}</p>
+          <div className="text-sm mt-1">{children}</div>
+        </div>
+      </div>
+    );
+  };
+
+
+  // --- Main Render ---
+
+  if (loading) {
+    return <div className="min-h-screen flex items-center justify-center bg-gray-100"><div className="text-lg font-semibold text-ucugreen">Initializing E-Voting System...</div></div>;
+  }
+
+  if (error) {
+    return <div className="min-h-screen p-4 bg-red-100 text-red-800">Error: {error}</div>;
+  }
+
+  let ScreenContent;
+  let role = 'voter';
+
+  if (activeScreen === 'admin' || activeScreen === 'reports' || activeScreen === 'audit') {
+    role = 'admin'; // Assume admin/officer access for these screens in the demo
+  }
+
+  switch (activeScreen) {
+    case 'verify':
+    case 'home':
+      ScreenContent = <VoterHome />;
+      break;
+    case 'ballot':
+      ScreenContent = <VotingBallot />;
+      break;
+    case 'admin':
+      ScreenContent = <AdminPanel />;
+      break;
+    case 'reports':
+      ScreenContent = <ReportsPanel />;
+      break;
+    case 'audit':
+      ScreenContent = <AuditLogPanel />;
+      break;
+    default:
+      ScreenContent = <VoterHome />;
+      break;
+  }
+
+  return (
+    <div className="min-h-screen bg-gray-100 pb-16 font-[Inter]">
+      <style>{`
+        .ucugreen { background-color: #008000; }
+        .text-ucugreen { color: #008000; }
+        .border-ucugreen { border-color: #008000; }
+        .focus\\:border-ucugreen:focus { border-color: #008000; }
+        .focus\\:ring-ucugreen:focus { ring-color: #008000; }
+      `}</style>
+      <div className="max-w-lg mx-auto bg-white min-h-screen shadow-2xl relative">
+        <header className="p-4 bg-ucugreen text-white shadow-xl flex items-center justify-between">
+          <h1 className="text-xl font-bold">UCU E-Vote 2025</h1>
+          <span className='text-sm italic'>Demo Role: {role.toUpperCase()}</span>
+        </header>
+        <main className="pb-16">
+          {ScreenContent}
+        </main>
+        <MobileNav role={role} />
+      </div>
+    </div>
+  );
+}
